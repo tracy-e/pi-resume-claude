@@ -1,5 +1,5 @@
 /**
- * Shared foreign-session resume flow for /resume-claude and /resume-codex.
+ * Shared foreign-session resume flow.
  *
  * Mirrors Grok Build's foreign-session resume flow:
  *   1. Discover sessions of `tool` for the current cwd
@@ -12,7 +12,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder, getSelectListTheme, keyHint, rawKeyHint } from "@earendil-works/pi-coding-agent";
@@ -24,19 +24,13 @@ const CORE_MD = join(PACKAGE_ROOT, "references", "CORE.md");
 
 /** Per-command wiring: which reader tool to use and how to label the flow. */
 export type ResumeTarget = {
-	/** Reader tool name (`claude`, `codex`). */
-	tool: "claude" | "codex";
+	/** Reader tool name. */
+	tool: "claude" | "codex" | "antigravity";
 	/** Registered command name, without the leading slash. */
 	command: string;
 	/** Human product name, e.g. "Claude Code". */
 	product: string;
-	/**
-	 * Turn budget for the injected payload. Codex rollouts routinely hold
-	 * hundreds of turns (median ~140, max 600+ in a real store) because every
-	 * tool call is its own item, which would cost tens of thousands of tokens to
-	 * replay whole. Claude transcripts stay an order of magnitude smaller, so
-	 * they keep the reader's uncapped default.
-	 */
+	/** Turn budget for the injected payload. */
 	maxTurns?: number;
 };
 
@@ -54,7 +48,9 @@ const LATEST_RE = /^(--continue|continue|-c|latest)$/i;
 // A transcript/store path is a direct reference too (CORE.md): the reader
 // resolves it without a discovery scan. Without this, a path typed in the TUI
 // would open the picker pre-filtered by the whole path and show no matches.
-const PATH_RE = /\.jsonl(?:\.zst)?$/i;
+function isTranscriptPath(ref: string, target: ResumeTarget): boolean {
+	return target.tool === "antigravity" ? /\.db$/i.test(ref) : /\.jsonl(?:\.zst)?$/i.test(ref);
+}
 
 type SessionSummary = {
 	session_id: string;
@@ -100,7 +96,8 @@ function findPython(): string | undefined {
 	if (cachedPython !== undefined) return cachedPython ?? undefined;
 	cachedPython = null;
 	for (const cmd of ["python3", "python"]) {
-		if (spawnSync(cmd, ["--version"], { encoding: "utf-8" }).status === 0) {
+		const probe = spawnSync(cmd, ["-c", "import sys; sys.exit(sys.version_info < (3, 8))"], { stdio: "ignore" });
+		if (probe.status === 0) {
 			cachedPython = cmd;
 			break;
 		}
@@ -193,9 +190,14 @@ async function showSession(
 	// where argparse would treat it as an unknown option (portability across
 	// Python). Mapping "latest" onto itself is a no-op, so the regex fits as-is.
 	// A relative transcript path is resolved against the session cwd: the reader
-	// opens it relative to the Pi process cwd, which can differ.
+	// opens it relative to the Pi process cwd, which can differ. The Antigravity
+	// reader expands home-relative database paths itself.
 	let resolved = LATEST_RE.test(ref.trim()) ? "latest" : ref;
-	if (PATH_RE.test(resolved) && !isAbsolute(resolved)) resolved = resolve(cwd, resolved);
+	const homeRelative = target.tool === "antigravity"
+		&& (resolved.startsWith("~/") || resolved.startsWith(`~${sep}`));
+	if (isTranscriptPath(resolved, target) && !isAbsolute(resolved) && !homeRelative) {
+		resolved = resolve(cwd, resolved);
+	}
 	const args = [target.tool, "show", "--cwd", cwd, "--json"];
 	if (target.maxTurns) args.push("--max-turns", String(target.maxTurns));
 	// `--` keeps a ref that starts with `-` (a typo, or a path) out of argparse's
@@ -356,9 +358,11 @@ async function pickSession(
 	ctx: ExtensionCommandContext,
 	sessions: SessionSummary[],
 	title: string,
-	initialFilter = "",
+	initialFilter: string,
+	requireExplicitHeadlessRef: boolean,
 ): Promise<SessionSummary | undefined> {
 	if (sessions.length === 0) return undefined;
+	if (!ctx.hasUI && requireExplicitHeadlessRef) return undefined;
 	// A lone session with no prefill is unambiguous; skip the picker.
 	if (sessions.length === 1 && !initialFilter) return sessions[0];
 	// No UI: force an explicit id rather than silently pick one.
@@ -459,15 +463,27 @@ async function pickSession(
 	return index >= 0 ? pool[index].session : undefined;
 }
 
-// Headless multi-match needs an explicit id; print the ids so one is pickable.
-// Otherwise an empty pick is a cancel.
+function notifyResume(
+	ctx: ExtensionCommandContext,
+	message: string,
+	type: "info" | "warning" | "error",
+): void {
+	// Pi's print and JSON modes discard UI notifications. Keep stdout for Pi's output.
+	if (!ctx.hasUI) {
+		process.stderr.write(`${message}\n`);
+		return;
+	}
+	ctx.ui.notify(message, type);
+}
+
+// An empty pick is a cancel unless the caller needs a list of ids.
 function notifyNoSelection(
 	ctx: ExtensionCommandContext,
 	candidates: SessionSummary[],
 	target: ResumeTarget,
 ): void {
-	if (!ctx.hasUI && candidates.length > 1) {
-		ctx.ui.notify(renderSessionList(candidates, ctx.cwd, target), "info");
+	if (!ctx.hasUI && (candidates.length > 1 || target.tool === "antigravity")) {
+		notifyResume(ctx, renderSessionList(candidates, ctx.cwd, target), "info");
 	} else {
 		ctx.ui.notify("Cancelled", "info");
 	}
@@ -484,7 +500,7 @@ async function pickAndShow(
 	title: string,
 	initialFilter: string,
 ): Promise<ShowResult | undefined> {
-	const picked = await pickSession(ctx, candidates, title, initialFilter);
+	const picked = await pickSession(ctx, candidates, title, initialFilter, target.tool === "antigravity");
 	if (!picked) {
 		notifyNoSelection(ctx, candidates, target);
 		return undefined;
@@ -493,7 +509,7 @@ async function pickAndShow(
 	// would send it back through a full discovery scan we just paid for.
 	const shown = await showSession(python, cwd, target, picked.path || picked.session_id);
 	if (!shown.ok) {
-		ctx.ui.notify(shown.message, "error");
+		notifyResume(ctx, shown.message, "error");
 		return undefined;
 	}
 	return shown.data;
@@ -512,25 +528,26 @@ async function pickFromAll(
 ): Promise<ShowResult | undefined> {
 	const listed = await listSessions(python, target.tool, cwd);
 	if (!listed.ok) {
-		ctx.ui.notify(listed.message, "error");
+		notifyResume(ctx, listed.message, "error");
 		return undefined;
 	}
 	// Discovery is over; the picker (or the id list) is the next thing the user
 	// sees, so stop claiming the reader is still working.
 	ctx.ui.setStatus(target.command, undefined);
+	const warning = listed.warnings?.find((w) => w.message)?.message;
 	if (listed.data.length === 0) {
 		// A broken foreign index reads as "no sessions" without this: surface the
 		// reader's warning instead of claiming the store is empty.
-		const warning = listed.warnings?.find((w) => w.message)?.message;
 		if (warning) {
-			ctx.ui.notify(warning, "error");
+			notifyResume(ctx, warning, "error");
 		} else {
-			ctx.ui.notify(`No ${target.product} sessions found for ${cwd}`, "warning");
+			notifyResume(ctx, `No ${target.product} sessions found for ${cwd}`, "warning");
 		}
 		return undefined;
 	}
-	// Headless with several matches falls through to pickSession, which declines
-	// to pick without a UI; notifyNoSelection then prints the ids to resume by.
+	if (warning && target.tool === "antigravity") {
+		notifyResume(ctx, warning, "warning");
+	}
 	return pickAndShow(
 		python,
 		ctx,
@@ -549,19 +566,18 @@ async function resumeSession(
 	target: ResumeTarget,
 ): Promise<void> {
 	if (!existsSync(READER)) {
-		ctx.ui.notify(`session_reader.py missing at ${READER}`, "error");
+		notifyResume(ctx, `session_reader.py missing at ${READER}`, "error");
 		return;
 	}
 
 	const python = findPython();
 	if (!python) {
-		ctx.ui.notify(`python3 not found (required to read ${target.product} sessions)`, "error");
+		notifyResume(ctx, `Python 3.8 or newer is required to read ${target.product} sessions.`, "error");
 		return;
 	}
 
 	const cwd = ctx.cwd;
 	const ref = args.trim();
-	const core = readCore();
 
 	// A direct ref (latest / native id / transcript path) resumes instantly.
 	// Empty or free-text refs open the searchable picker over *all* sessions in
@@ -569,7 +585,7 @@ async function resumeSession(
 	// -- a typo shows an adjustable list instead of a hard "no session matched"
 	// error. Headless/RPC keeps the reader-driven resolution (id listing /
 	// server-side match).
-	const directRef = LATEST_RE.test(ref) || UUID_RE.test(ref) || PATH_RE.test(ref);
+	const directRef = LATEST_RE.test(ref) || UUID_RE.test(ref) || isTranscriptPath(ref, target);
 	const usePicker = !directRef && (!ref || (ctx.hasUI && ctx.mode === "tui"));
 
 	let session: ShowResult | undefined;
@@ -595,17 +611,32 @@ async function resumeSession(
 			);
 			if (!session) return;
 		} else {
-			ctx.ui.notify(shown.message, "error");
+			notifyResume(ctx, shown.message, "error");
 			return;
 		}
 	}
 
-	const prompt = buildHandoffPrompt(session, target, core);
+	for (const warning of session.warnings ?? []) {
+		if (warning.code === "antigravity_index_unusable" && warning.message) {
+			notifyResume(ctx, warning.message, "warning");
+		}
+	}
+	const prompt = buildHandoffPrompt(session, target, readCore());
 	const label = session.title || session.session_id;
-
 	if (!ctx.isIdle()) {
 		pi.sendUserMessage(prompt, { deliverAs: "followUp" });
 		ctx.ui.notify(`Queued ${target.product} resume: ${label}`, "info");
+		return;
+	}
+
+	if (!ctx.hasUI) {
+		// A custom turn starts before returning. A user message can still be in
+		// asynchronous preflight when waitForIdle checks the session.
+		pi.sendMessage(
+			{ customType: target.command, content: prompt, display: true },
+			{ triggerTurn: true },
+		);
+		await ctx.waitForIdle();
 		return;
 	}
 

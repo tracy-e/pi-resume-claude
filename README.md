@@ -1,9 +1,9 @@
 # pi-resume-claude
 
-Resume Claude Code and Codex sessions inside Pi.
+Resume Claude Code, Codex, and Google Antigravity sessions inside Pi.
 
-This package ports Grok Build's foreign-session resume flow: scan the foreign
-CLI's session store, read the transcript as inert history, inject a handoff
+This package ports Grok Build's foreign-session resume flow: scan a local
+session store, read the transcript as inert history, inject a handoff
 prompt into the current Pi session, and let the model summarize and continue.
 
 ## Install
@@ -29,18 +29,21 @@ pi install /absolute/path/to/pi-resume-claude
 Requirements:
 
 - Node.js ≥ 20
-- `python3` (used by `session_reader.py`)
+- Python 3.8 or later
 - A foreign session store on disk:
   - Claude Code: `~/.claude` (override with `CLAUDE_CONFIG_DIR`)
   - Codex: `~/.codex` (override with `CODEX_HOME`)
+  - Antigravity: `~/.gemini/antigravity-cli` (CLI) or
+    `~/.gemini/antigravity` (desktop app 2.x)
 - Only for Codex archives: Python 3.14+ or a `zstd` binary on `PATH`, needed to
   read `.jsonl.zst` rollouts
 
 ## Usage
 
 ```text
-/resume-claude [latest | <session-id> | <title keywords>]
-/resume-codex  [latest | <session-id> | <title keywords>]
+/resume-claude      [latest | <session-id> | <title keywords>]
+/resume-codex       [latest | <session-id> | <title keywords>]
+/resume-antigravity [latest | <session-id> | <title keywords>]
 ```
 
 | Form | Behavior |
@@ -49,11 +52,12 @@ Requirements:
 | free text | The same picker, pre-filtered by those words (editable, so a typo just narrows to nothing instead of failing) |
 | `latest` | Resume the newest session directly, no picker (aliases: `continue`, `-c`) |
 | session id | Resume that session directly by native UUID |
+| transcript path | Resume directly from a transcript path or an Antigravity `conversations/<uuid>.db` path |
 
-Filtering matches the title and the session id. Headless (no TUI) has no picker:
-it prints the session ids so you can resume by id.
+Filtering matches the title and the session id. In Pi print or JSON mode,
+`/resume-antigravity` prints session IDs to stderr for direct resume.
 
-Either command will:
+Each command will:
 
 1. Run the bundled `session_reader.py` against the foreign transcripts
 2. Inject a handoff prompt plus inert session JSON
@@ -64,13 +68,13 @@ You can also invoke a skill directly (model auto-match or manual):
 ```text
 /skill:resume-claude
 /skill:resume-codex latest
+/skill:resume-antigravity latest
 ```
 
 ### What gets listed
 
-Both readers mirror their CLI's own resume picker:
+Discovery lists sessions run in the cwd or any subdirectory, newest first.
 
-- Sessions run in the cwd or any subdirectory, newest first.
 - Claude Code: sessions live under `~/.claude/projects/<slugified cwd>/`; a
   session that started in a parent directory and later entered this one is
   included.
@@ -78,6 +82,12 @@ Both readers mirror their CLI's own resume picker:
   falling back to a `sessions/` scan when that index is missing. Non-interactive
   (`codex exec`), sub-agent, guardian-review, and archived threads are excluded,
   as are stub rollouts that were opened but never used.
+- Antigravity: discovery uses the local `conversation_summaries.db` indexes
+  from the app and CLI. UUIDs prefer the current workspace. When copies in
+  different workspaces match, use a `conversations/<uuid>.db` path to select
+  the exact copy. The reader prefers `transcript_full.jsonl` when both logs
+  reach the same user request. Both stores are readable while Antigravity
+  is closed.
 
 ## Safety boundary
 
@@ -96,10 +106,9 @@ The handoff is bounded so a long session cannot flood the new context:
 - `--max-text-chars` (default 2000) caps each message's text.
 - `--max-tool-chars` (default 300) caps each recovered tool input/output.
 - `--max-turns` keeps the opening turns plus the most recent ones and elides the
-  middle. The reader defaults to `0` (no cap) and reports what it did; the
-  `/resume-codex` command passes `120` because a Codex rollout records every tool
-  call as its own item (a real TimeHut store: median ~140 turns, max 616, i.e.
-  200–270 KB of JSON uncapped versus ~60 KB capped).
+  middle. `/resume-codex` passes `120`; `/resume-antigravity` uses the reader's
+  default of `120`. For the other tools, the standalone reader defaults to `0`
+  (no cap).
 
 Truncation and elision always surface as `message_text_truncated` and
 `turns_elided` warnings in the payload.
@@ -109,11 +118,13 @@ Truncation and elision always surface as `message_text_truncated` and
 ```text
 extensions/resume-claude.ts          # /resume-claude command
 extensions/resume-codex.ts           # /resume-codex command
+extensions/resume-antigravity.ts     # /resume-antigravity command
 extensions/resume-session.ts         # shared discover → pick → handoff flow
 skills/resume-claude/SKILL.md
 skills/resume-codex/SKILL.md
+skills/resume-antigravity/SKILL.md
 references/CORE.md                   # handoff and safety rules
-scripts/session_reader.py            # Claude Code + Codex session reader
+scripts/session_reader.py            # shared session reader
 ```
 
 `session_reader.py` is adapted from Grok Build's bundled skill reader and keeps
@@ -124,6 +135,8 @@ python3 scripts/session_reader.py claude list --cwd "$PWD" --json
 python3 scripts/session_reader.py claude show latest --cwd "$PWD" --json
 python3 scripts/session_reader.py codex  list --cwd "$PWD" --json
 python3 scripts/session_reader.py codex  show latest --cwd "$PWD" --json
+python3 scripts/session_reader.py antigravity list --cwd "$PWD" --json
+python3 scripts/session_reader.py antigravity show latest --cwd "$PWD" --json
 ```
 
 ## Uninstall

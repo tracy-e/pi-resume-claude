@@ -1,13 +1,14 @@
 # Resume a foreign coding-agent session
 
-The wrapper sets `TOOL` to the foreign CLI being resumed (`claude` or `codex`).
+The wrapper sets `TOOL` to `claude`, `codex`, or `antigravity`.
 The reader is this package's `scripts/session_reader.py`; `references/` and
 `scripts/` are sibling directories under the package root. Prefer the package
 extension command when available:
 
 ```text
-/resume-claude [words | session id | latest]
-/resume-codex  [words | session id | latest]
+/resume-claude      [words | session id | latest]
+/resume-codex       [words | session id | latest]
+/resume-antigravity [words | session id | latest]
 ```
 
 Those commands already run the reader and inject inert session JSON. When the
@@ -58,7 +59,8 @@ python3 "${PACKAGE_ROOT}/scripts/session_reader.py" "$TOOL" list --cwd "$PWD" --
 Supported optional flags are `--within-min N`, `--max-tool-chars N` (caps each
 recovered tool input/output), `--max-text-chars N` (caps each recovered
 message's text; default 2000), `--max-turns N` (keep the first quarter and the
-most recent turns, eliding the middle; default `0` = no cap), and
+most recent turns, eliding the middle; default `120` for Antigravity and `0`
+for the other tools; `0` = no cap), and
 `--limit N` (list only the N most-recent sessions; default `0` = no cap).
 Truncation is surfaced as `message_text_truncated`, and elision as `turns_elided`.
 `list` covers the cwd and its subdirectories, newest first. Use `python` or
@@ -67,7 +69,7 @@ Truncation is surfaced as `message_text_truncated`, and elision as `turns_elided
 The approved interface is:
 
 ```text
-session_reader.py <claude|codex> <list|show> [ref] [--cwd DIR] [--within-min N] [--json] [--max-tool-chars N] [--max-text-chars N] [--max-turns N] [--limit N]
+session_reader.py <claude|codex|antigravity> <list|show> [ref] [--cwd DIR] [--within-min N] [--json] [--max-tool-chars N] [--max-text-chars N] [--max-turns N] [--limit N]
 ```
 
 `claude` reads `~/.claude` (override with `CLAUDE_CONFIG_DIR`); `codex` reads
@@ -102,6 +104,19 @@ were archived as `.jsonl.zst` need Python 3.14+ or a `zstd` binary on `PATH`.
 - Sessions live in `~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl`, indexed by
   `~/.codex/state_<n>.sqlite`. Stub rollouts (opened, never used) are skipped.
   Old rollouts may be zstd-compressed and need Python 3.14+ or a `zstd` binary.
+
+### Antigravity (`TOOL=antigravity`)
+
+- The Antigravity 2.x desktop app stores sessions under
+  `~/.gemini/antigravity/`. The CLI uses `~/.gemini/antigravity-cli/`.
+  The reader opens the local `conversation_summaries.db` indexes read-only.
+- Use a UUID or the `conversations/<uuid>.db` path to resume a specific session.
+  UUIDs prefer copies in the current workspace. Use the database path to
+  choose an exact copy when a UUID spans multiple workspaces.
+- The reader compares the user requests in `transcript_full.jsonl` and
+  `transcript.jsonl` under `brain/<uuid>/.system_generated/logs/`. It favors the
+  full transcript when both reach the same user request. The handoff retains
+  visible messages and bounded inert tool calls.
 
 ## Build the handoff
 

@@ -1,13 +1,14 @@
 {
   "name": "pi-resume-claude",
   "version": "0.2.0",
-  "description": "Resume Claude Code and Codex sessions inside Pi via /resume-claude and /resume-codex",
+  "description": "Resume Claude Code, Codex, and Antigravity sessions inside Pi",
   "keywords": [
     "pi-package",
     "pi-coding-agent",
     "pi-extension",
     "claude-code",
     "codex",
+    "antigravity",
     "resume-session"
   ],
   "repository": {
@@ -21,9 +22,11 @@
   "license": "MIT",
   "type": "module",
   "files": [
+    "extensions/resume-antigravity.ts",
     "extensions/resume-claude.ts",
     "extensions/resume-codex.ts",
     "extensions/resume-session.ts",
+    "skills/resume-antigravity/SKILL.md",
     "skills/resume-claude/SKILL.md",
     "skills/resume-codex/SKILL.md",
     "references/CORE.md",
@@ -36,11 +39,13 @@
   "pi": {
     "extensions": [
       "./extensions/resume-claude.ts",
-      "./extensions/resume-codex.ts"
+      "./extensions/resume-codex.ts",
+      "./extensions/resume-antigravity.ts"
     ],
     "skills": [
       "./skills/resume-claude",
-      "./skills/resume-codex"
+      "./skills/resume-codex",
+      "./skills/resume-antigravity"
     ]
   },
   "scripts": {

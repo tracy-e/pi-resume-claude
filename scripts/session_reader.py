@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read Claude Code and Codex sessions as untrusted inert history."""
+"""Read Claude Code, Codex, and Antigravity sessions as untrusted inert history."""
 
 from __future__ import annotations
 
@@ -9,14 +9,18 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
-from contextlib import contextmanager
+from collections import deque
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Iterator, TextIO
+from urllib.parse import unquote, urlsplit
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -24,7 +28,8 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-TOOLS = ("claude", "codex")
+TOOLS = ("claude", "codex", "antigravity")
+ANTIGRAVITY_MAX_TURNS = 120
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -366,7 +371,7 @@ def _parse_record_line(line: str) -> tuple[dict[str, Any] | None, bool]:
         return None, False
     try:
         value = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None, True
     return (value, False) if isinstance(value, dict) else (None, True)
 
@@ -1017,7 +1022,7 @@ def read_claude_session(
     result = {
         "tool": "claude",
         "source": "claude-code",
-        "session_id": session_path.name.removesuffix(".jsonl"),
+        "session_id": session_path.stem if session_path.suffix == ".jsonl" else session_path.name,
         "path": str(session_path),
         "title": _claude_title(records, turns),
         "cwd": cwd,
@@ -1047,7 +1052,13 @@ def _is_codex_rollout_name(name: str) -> bool:
 
 def _codex_id_from_path(path: Path) -> str:
     match = CODEX_ROLLOUT_RE.match(path.name)
-    return match.group(1) if match else path.name.removesuffix(".jsonl.zst").removesuffix(".jsonl")
+    if match:
+        return match.group(1)
+    name = path.name
+    for suffix in (".jsonl.zst", ".jsonl"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name
 
 
 @contextmanager
@@ -1223,7 +1234,9 @@ def _codex_record_cwds(records: list[dict[str, Any]]) -> set[str]:
         if not isinstance(value, str) or not value:
             continue
         # Codex records some per-item cwds as file:// URIs.
-        cwds.add(os.path.normpath(value.removeprefix("file://")))
+        if value.startswith("file://"):
+            value = value[len("file://"):]
+        cwds.add(os.path.normpath(value))
     return cwds
 
 
@@ -1583,22 +1596,26 @@ def _codex_state_database(home: Path) -> Path | None:
     return max(candidates, default=(0, None), key=lambda item: item[0])[1]
 
 
+def _connect_sqlite_readonly(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    if immutable:
+        uri += "&immutable=1"
+    # A short busy timeout tolerates live writers without stalling discovery.
+    return sqlite3.connect(uri, uri=True, timeout=2.0)
+
+
 @contextmanager
 def _open_sqlite_readonly(path: Path) -> Iterator[sqlite3.Connection]:
-    # Codex holds the database open while it runs, so read-only + a short busy
-    # timeout keeps a live session from turning discovery into an error. A
-    # failure here is not fatal: callers fall back to scanning rollout files.
-    # Yield via a contextmanager so the connection is closed, not just
-    # committed (`with sqlite3.Connection` never closes the handle).
     try:
-        database = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-        database.execute("PRAGMA query_only = ON")
+        database = _connect_sqlite_readonly(path)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise ReaderError(f"failed to open Codex thread index {path}: {exc}") from exc
-    try:
+    with closing(database):
+        try:
+            database.execute("PRAGMA query_only = ON")
+        except sqlite3.Error as exc:
+            raise ReaderError(f"failed to open Codex thread index {path}: {exc}") from exc
         yield database
-    finally:
-        database.close()
 
 
 def _table_columns(database: sqlite3.Connection, table: str) -> set[str]:
@@ -2008,6 +2025,487 @@ def _find_codex_id(session_id: str, cwd: str) -> dict[str, Any] | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Antigravity
+# ---------------------------------------------------------------------------
+
+
+def _antigravity_stores() -> tuple[tuple[str, Path], ...]:
+    home = Path.home() / ".gemini"
+    return (
+        ("antigravity-cli", home / "antigravity-cli"),
+        ("antigravity-app", home / "antigravity"),
+    )
+
+
+def _antigravity_store_file(root: Path, path: Path, *, nonempty: bool = False) -> bool:
+    # Check parent directories too: a generated log must come from this store.
+    try:
+        info = path.stat()
+        return (
+            stat.S_ISREG(info.st_mode)
+            and (not nonempty or info.st_size > 0)
+            and path.resolve() == root.resolve() / path.relative_to(root)
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _antigravity_logs(root: Path, session_id: str) -> Iterator[Path]:
+    logs = root / "brain" / session_id / ".system_generated" / "logs"
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        path = logs / name
+        if _antigravity_store_file(root, path, nonempty=True):
+            yield path
+
+
+_ANTIGRAVITY_MAX_RECORD_CHARS = 1024 * 1024
+
+
+def _antigravity_log_records(
+    transcript: Path,
+) -> Iterator[tuple[dict[str, Any] | None, bool]]:
+    """Yield records, or a missing record with a flag marking an oversized line."""
+    read_size = _ANTIGRAVITY_MAX_RECORD_CHARS + 1
+    with _open_plain_jsonl(transcript) as handle:
+        while line := handle.readline(read_size):
+            if len(line) == read_size and not line.endswith("\n"):
+                # Drain the rest of this physical line in bounded reads.
+                while line and not line.endswith("\n"):
+                    line = handle.readline(read_size)
+                yield None, True
+                continue
+            record, malformed = _parse_record_line(line)
+            if record is not None or malformed:
+                yield record, False
+
+
+def _antigravity_is_user(record: dict[str, Any]) -> bool:
+    return record.get("type") == "USER_INPUT" and record.get("source") == "USER_EXPLICIT"
+
+
+def _antigravity_user_records(transcript: Path) -> Iterator[dict[str, Any]]:
+    with closing(_antigravity_log_records(transcript)) as records:
+        for record, _ in records:
+            if record is not None and _antigravity_is_user(record):
+                content = record.get("content")
+                if isinstance(content, str) and content.strip():
+                    yield record
+
+
+def _antigravity_has_recoverable_log(path: Path) -> bool:
+    for transcript in _antigravity_logs(path.parent.parent, path.stem):
+        try:
+            with closing(_antigravity_user_records(transcript)) as users:
+                if next(users, None) is not None:
+                    return True
+        except ReaderError:
+            continue
+    return False
+
+
+def _antigravity_log_progress(transcript: Path) -> tuple[int | None, int | None, int]:
+    count = 0
+    last: dict[str, Any] = {}
+    try:
+        for last in _antigravity_user_records(transcript):
+            count += 1
+    except ReaderError:
+        return None, None, 0
+    timestamp = last.get("created_at")
+    step = last.get("step_index")
+    return (
+        _timestamp_to_millis(timestamp) if isinstance(timestamp, str) else None,
+        step if type(step) is int and step >= 0 else None,
+        count,
+    )
+
+
+@contextmanager
+def _antigravity_index_readonly(path: Path) -> Iterator[sqlite3.Connection]:
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    if wal.is_symlink() or shm.is_symlink():
+        raise sqlite3.OperationalError("conversation index has linked SQLite sidecars")
+
+    if wal.is_file() and shm.is_file():
+        with closing(_connect_sqlite_readonly(path)) as database:
+            yield database
+        return
+
+    # A normal read-only SQLite connection can create missing sidecars. If
+    # there is no WAL data to replay, immutable mode avoids creating them.
+    with path.open("rb") as handle:
+        header = handle.read(20)
+    wal_mode = header.startswith(b"SQLite format 3\0") and header[18:20] == b"\x02\x02"
+    try:
+        has_wal_data = wal.stat().st_size > 0
+    except FileNotFoundError:
+        has_wal_data = False
+    if not (wal_mode and has_wal_data):
+        with closing(_connect_sqlite_readonly(path, immutable=wal_mode)) as database:
+            yield database
+        return
+
+    def signature(file: Path) -> tuple[int, int, int, int, int]:
+        info = file.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    # Rebuild missing shared memory on a private copy. A checkpoint or WAL
+    # reset during the copy can mix generations, so check both source files
+    # and retry before allowing SQLite to replay any frames.
+    with tempfile.TemporaryDirectory(prefix="pi-antigravity-index-") as directory:
+        snapshot = Path(directory) / path.name
+        for _ in range(3):
+            try:
+                before = signature(path), signature(wal)
+                shutil.copyfile(path, snapshot)
+                shutil.copyfile(wal, snapshot.with_name(wal.name))
+                if before == (signature(path), signature(wal)):
+                    break
+            except FileNotFoundError:
+                continue
+        else:
+            raise sqlite3.OperationalError("conversation index changed while copying its WAL")
+        with closing(_connect_sqlite_readonly(snapshot)) as database:
+            yield database
+
+
+def _antigravity_index_rows(
+    root: Path, session_id: str | None
+) -> list[sqlite3.Row]:
+    path = root / "conversation_summaries.db"
+    if not _antigravity_store_file(root, path):
+        return []
+    with _antigravity_index_readonly(path) as database:
+        database.row_factory = sqlite3.Row
+        columns = "conversation_id, title, preview, workspace_uris, last_modified_time"
+        select = f"SELECT {columns} FROM conversation_summaries"
+        if session_id is not None:
+            return database.execute(
+                f"{select} WHERE conversation_id = ? COLLATE NOCASE", (session_id,)
+            ).fetchall()
+        killed = _sql_column(
+            _table_columns(database, "conversation_summaries"), "killed", "0"
+        )
+        return database.execute(
+            f"{select} WHERE nesting_depth = 0 AND step_count > 0 AND {killed} = 0"
+        ).fetchall()
+
+
+def _antigravity_workspaces(raw: Any) -> Iterator[str]:
+    try:
+        uris = json.loads(raw) if isinstance(raw, str) and raw else []
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(uris, list):
+        return
+    for uri in uris:
+        if not isinstance(uri, str) or not uri.startswith("file://"):
+            continue
+        try:
+            parsed = urlsplit(uri)
+            path = unquote(parsed.path, errors="strict")
+        except ValueError:
+            continue
+        if parsed.netloc.casefold() not in ("", "localhost") or parsed.query or parsed.fragment:
+            continue
+        if os.name == "nt" and re.match(r"^/[a-zA-Z]:", path):
+            path = path[1:]
+        if "\0" not in path and os.path.isabs(path):
+            yield os.path.normpath(path)
+
+
+def _antigravity_workspace_matches(workspace: str | None, cwd: Path) -> bool:
+    if workspace is None:
+        return False
+    path = Path(workspace)
+    return path == cwd or cwd in path.parents
+
+
+def _antigravity_candidates(
+    source: str,
+    root: Path,
+    *,
+    cwd: Path,
+    within_min: int = 0,
+    session_id: str | None = None,
+    warnings: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        rows = _antigravity_index_rows(root, session_id)
+    except (OSError, sqlite3.Error) as exc:
+        if warnings is not None:
+            _add_warning(
+                warnings,
+                "antigravity_index_unusable",
+                f"Could not read the {source} conversation index: {exc}.",
+            )
+        return []
+
+    sessions: list[dict[str, Any]] = []
+    for row in rows:
+        native_id = row["conversation_id"]
+        if not isinstance(native_id, str) or not UUID_RE.fullmatch(native_id):
+            continue
+        workspaces = list(_antigravity_workspaces(row["workspace_uris"]))
+        workspace = next(
+            (path for path in workspaces if _antigravity_workspace_matches(path, cwd)),
+            None,
+        )
+        if workspace is None:
+            if session_id is None:
+                continue
+            workspace = next(iter(workspaces), None)
+        path = root / "conversations" / f"{native_id}.db"
+        updated = _timestamp_to_millis(row["last_modified_time"]) or _mtime_millis(path)
+        if not _within(updated, within_min):
+            continue
+        sessions.append(
+            _session_summary(
+                "antigravity",
+                source,
+                native_id.casefold(),
+                path,
+                title=_one_line(row["title"], 200) or _one_line(row["preview"], 200),
+                cwd=workspace,
+                branch=None,
+                updated_at_ms=updated,
+            )
+        )
+    return sessions
+
+
+def _antigravity_candidate_is_readable(session: dict[str, Any]) -> bool:
+    path = Path(session["path"])
+    return _antigravity_store_file(
+        path.parent.parent, path
+    ) and _antigravity_has_recoverable_log(path)
+
+
+def _find_antigravity_id(
+    session_id: str,
+    cwd: str,
+    path: Path | None = None,
+    warnings: list[dict[str, str]] | None = None,
+) -> dict[str, Any] | None:
+    target = Path(os.path.abspath(Path(cwd).expanduser()))
+    sessions: list[dict[str, Any]] = []
+    for source, root in _antigravity_stores():
+        if path is not None and path.parent != root / "conversations":
+            continue
+        for session in _antigravity_candidates(
+            source, root, cwd=target, session_id=session_id, warnings=warnings
+        ):
+            if path is None or Path(session["path"]) == path:
+                sessions.append(session)
+    if path is None:
+        scoped = [
+            session for session in sessions if _antigravity_workspace_matches(session["cwd"], target)
+        ]
+        if scoped:
+            # Scope before checking logs. An unavailable local copy must not
+            # silently send another workspace's transcript to Pi.
+            sessions = scoped
+        elif len(sessions) > 1:
+            workspaces = {session["cwd"] for session in sessions}
+            if len(workspaces) > 1 or None in workspaces:
+                paths = "\n".join(f"  {_safe_text(session['path'])}" for session in sessions)
+                raise ReaderError(
+                    f"Antigravity ID {session_id} has copies in different workspaces. "
+                    f"Choose a conversation database path:\n{paths}"
+                )
+    readable = [session for session in sessions if _antigravity_candidate_is_readable(session)]
+    return next(iter(_sort_and_dedupe(readable)), None)
+
+
+def _render_antigravity_record(
+    record: dict[str, Any], max_tool_chars: int
+) -> Iterator[dict[str, Any] | None]:
+    kind = record.get("type")
+    if not isinstance(kind, str):
+        yield None
+        return
+    if _antigravity_is_user(record):
+        role = "user"
+    elif kind == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
+        role = "assistant"
+    else:
+        return
+
+    content = record.get("content")
+    if isinstance(content, str):
+        if content.strip():
+            yield _turn(role, text=content)
+    elif content is not None:
+        yield None
+    if role == "user":
+        return
+
+    calls = record.get("tool_calls", [])
+    if not isinstance(calls, list):
+        yield None
+        return
+    for call in calls:
+        name = call.get("name") if isinstance(call, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            yield None
+            continue
+        try:
+            preview = _json_preview(call.get("args", ""), max_tool_chars)
+        except RecursionError:
+            yield None
+            continue
+        yield _turn(
+            "assistant",
+            tool_calls=[
+                {
+                    "id": None,
+                    "name": _one_line(name, max_tool_chars)[:max_tool_chars],
+                    "input": preview[:max_tool_chars],
+                    "inert": True,
+                }
+            ],
+        )
+
+
+def _read_antigravity_log(
+    transcript: Path,
+    candidate: dict[str, Any],
+    max_tool_chars: int,
+    max_text_chars: int,
+    max_turns: int,
+    warnings: list[dict[str, str]],
+) -> dict[str, Any]:
+    head_size, tail_size = _turn_budget(max(0, max_turns))
+    opening: list[dict[str, Any]] = []
+    recent: deque[dict[str, Any]] = deque(maxlen=tail_size)
+    last_turns: dict[str, dict[str, Any]] = {}
+    created_at = None
+    malformed = oversized = truncated = text_truncated = total_turns = 0
+    for record, too_large in _antigravity_log_records(transcript):
+        if record is None:
+            oversized += int(too_large)
+            malformed += int(not too_large)
+            continue
+        rendered = bad = False
+        for turn in _render_antigravity_record(record, max_tool_chars):
+            if turn is None:
+                bad = True
+                continue
+            rendered = True
+            text_truncated += int(_truncate_turn_text(turn, max_text_chars))
+            total_turns += 1
+            last_turns[turn["role"]] = turn
+            if max_turns <= 0 or len(opening) < head_size:
+                opening.append(turn)
+            else:
+                recent.append(turn)
+        malformed += int(bad)
+        if not rendered:
+            continue
+        if created_at is None and isinstance(timestamp := record.get("created_at"), str):
+            created_at = _iso_from_millis(_timestamp_to_millis(timestamp))
+        fields = record.get("truncated_fields")
+        if isinstance(fields, list) and any(field in ("content", "tool_calls") for field in fields):
+            truncated += 1
+    if "user" not in last_turns:
+        raise ReaderError(f"No recoverable user messages in {transcript.name}.")
+    if malformed:
+        _add_warning(
+            warnings,
+            "malformed_records_skipped",
+            f"Skipped malformed data in {malformed} Antigravity transcript record(s).",
+        )
+    if oversized:
+        _add_warning(
+            warnings,
+            "antigravity_records_oversized",
+            f"Skipped {oversized} Antigravity transcript record(s) over "
+            f"{_ANTIGRAVITY_MAX_RECORD_CHARS} characters.",
+        )
+    if truncated:
+        _add_warning(
+            warnings,
+            "antigravity_transcript_truncated",
+            f"Antigravity truncated text or tool calls in {truncated} transcript record(s).",
+        )
+    _warn_truncated_turn_text(warnings, text_truncated, max_text_chars, "transcript")
+    if max_turns > 0:
+        _warn_turns_elided(warnings, total_turns, head_size, tail_size)
+    # Derive the signals even if a tool-heavy tail pushed either turn out of
+    # the retained transcript window.
+    result = _finalize_result(
+        {
+            **candidate,
+            "created_at": created_at,
+            "turns": list(last_turns.values()),
+            "warnings": warnings,
+        }
+    )
+    opening.extend(recent)
+    result["turns"] = opening
+    result.pop("updated_at_ms", None)
+    return result
+
+
+def read_antigravity_session(
+    candidate: dict[str, Any],
+    max_tool_chars: int = 300,
+    max_text_chars: int = 2000,
+    max_turns: int = ANTIGRAVITY_MAX_TURNS,
+) -> dict[str, Any]:
+    path = Path(candidate["path"])
+    logs = list(_antigravity_logs(path.parent.parent, path.stem))
+    preferred_warning = None
+    if len(logs) == 2:
+        full, balanced = map(_antigravity_log_progress, logs)
+        # Timestamps take precedence over step indexes, which can decrease
+        # after a rewind. Use the user count only when neither is comparable.
+        positions = [
+            (newer, older)
+            for newer, older in zip(balanced[:2], full[:2])
+            if newer is not None and older is not None
+        ]
+        order = positions or [(balanced[2], full[2])]
+        if balanced[2] and not full[2]:
+            logs.reverse()
+            preferred_warning = _warning(
+                "antigravity_transcript_fallback",
+                "Read the balanced Antigravity transcript because the full log was unusable.",
+            )
+        elif next((newer > older for newer, older in order if newer != older), False):
+            logs.reverse()
+            preferred_warning = _warning(
+                "antigravity_transcript_newer",
+                "Read the balanced Antigravity transcript because it has a newer user request.",
+            )
+    read_error = None
+    for transcript in logs:
+        warnings = []
+        if read_error:
+            fallback = "balanced" if transcript.name == "transcript.jsonl" else "full"
+            failed = "full" if fallback == "balanced" else "balanced"
+            warnings.append(
+                _warning(
+                    "antigravity_transcript_fallback",
+                    f"Read the {fallback} Antigravity transcript because the {failed} log was unusable. {read_error}",
+                )
+            )
+        elif preferred_warning and transcript == logs[0]:
+            warnings.append(preferred_warning)
+        try:
+            return _read_antigravity_log(
+                transcript, candidate, max_tool_chars, max_text_chars, max_turns, warnings
+            )
+        except ReaderError as exc:
+            read_error = str(exc)
+    message = f"No usable Antigravity transcript for {path.stem}."
+    if read_error:
+        message += f" {read_error}"
+    raise ReaderError(message)
+
+
 def _sort_and_dedupe(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ordered = sorted(
         sessions,
@@ -2042,11 +2540,32 @@ def discover_sessions(
         return _sort_and_dedupe(
             _discover_codex(requested_cwd, within_min, limit, warnings)
         )
+    if tool == "antigravity":
+        target = Path(os.path.abspath(requested_cwd))
+        sessions = _sort_and_dedupe(
+            [
+                session
+                for source, root in _antigravity_stores()
+                for session in _antigravity_candidates(
+                    source, root, cwd=target, within_min=within_min, warnings=warnings
+                )
+                if _antigravity_candidate_is_readable(session)
+            ]
+        )
+        return sessions[:limit] if limit else sessions
     return _sort_and_dedupe(_discover_claude(requested_cwd, within_min, limit))
 
 
 def _candidate_from_path(tool: str, raw_path: str, cwd: str) -> dict[str, Any] | None:
     path = Path(raw_path).expanduser()
+    if tool == "antigravity":
+        if path.suffix == ".db" and UUID_RE.fullmatch(path.stem):
+            path = Path(os.path.abspath(Path(cwd).expanduser() / path))
+            candidate = _find_antigravity_id(path.stem, cwd, path)
+            if candidate is None:
+                raise ReaderError(f"No readable Antigravity session found at {path}.")
+            return candidate
+        return None
     if not path.exists() or path.is_symlink():
         return None
     if tool == "claude" and path.is_file() and path.suffix == ".jsonl":
@@ -2094,6 +2613,8 @@ def resolve_session(
     reference: str | None,
     cwd: str,
     within_min: int = 0,
+    *,
+    warnings: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     ref = (reference or "").strip()
     if not ref or ref.casefold() in _LATEST_ALIASES:
@@ -2101,19 +2622,29 @@ def resolve_session(
     path_candidate = _candidate_from_path(tool, ref, cwd)
     if path_candidate is not None:
         return path_candidate
+    diagnostics = warnings if warnings is not None else []
     # A native id is directly addressable, so resolve it by path before paying
     # for a discovery scan that walks every ancestor/descendant slug dir and
     # light-reads each transcript. Discovery only ever yields UUID-named ids, so
     # matching a discovered session_id would land here anyway.
     if UUID_RE.fullmatch(ref):
-        found = _find_codex_id(ref, cwd) if tool == "codex" else _find_claude_id(ref, cwd)
+        if tool == "antigravity":
+            found = _find_antigravity_id(ref, cwd, warnings=diagnostics)
+        elif tool == "codex":
+            found = _find_codex_id(ref, cwd)
+        else:
+            found = _find_claude_id(ref, cwd)
         if found is not None:
             return found
-        raise ReaderError(f"no {tool} session found for native id {ref}")
-    sessions = discover_sessions(tool, cwd, within_min)
+        details = "".join(f" {warning['message']}" for warning in diagnostics)
+        raise ReaderError(f"no {tool} session found for native id {ref}{details}")
+    sessions = discover_sessions(
+        tool, cwd, within_min, warnings=diagnostics if tool == "antigravity" else None
+    )
+    details = "".join(f" {warning['message']}" for warning in diagnostics)
     if ref == "latest":
         if not sessions:
-            raise ReaderError(f"no {tool} session found for cwd {cwd}")
+            raise ReaderError(f"no {tool} session found for cwd {cwd}{details}")
         return sessions[0]
     query = " ".join(ref.casefold().split())
     # Mirror the TUI picker's haystack: a short id fragment is the natural key
@@ -2131,7 +2662,7 @@ def resolve_session(
         return matches[0]
     if len(matches) > 1:
         raise AmbiguousReference(ref, matches)
-    raise ReaderError(f"no {tool} session matched {ref!r} for cwd {cwd}")
+    raise ReaderError(f"no {tool} session matched {ref!r} for cwd {cwd}{details}")
 
 
 def render_human(result: dict[str, Any]) -> str:
@@ -2212,21 +2743,28 @@ def read_session(
     candidate: dict[str, Any],
     max_tool_chars: int = 300,
     max_text_chars: int = 2000,
-    max_turns: int = 0,
+    max_turns: int | None = None,
 ) -> dict[str, Any]:
     """Read the resolved candidate with its own tool's reader."""
+    if candidate["tool"] == "antigravity":
+        return read_antigravity_session(
+            candidate,
+            max_tool_chars,
+            max_text_chars,
+            ANTIGRAVITY_MAX_TURNS if max_turns is None else max_turns,
+        )
     if candidate["tool"] == "codex":
         return read_codex_session(
-            candidate["path"], max_tool_chars, max_text_chars, max_turns
+            candidate["path"], max_tool_chars, max_text_chars, max_turns or 0
         )
     return read_claude_session(
-        candidate["path"], max_tool_chars, max_text_chars, max_turns
+        candidate["path"], max_tool_chars, max_text_chars, max_turns or 0
     )
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Read Claude Code and Codex sessions as inert history."
+        description="Read Claude Code, Codex, and Antigravity sessions as inert history."
     )
     parser.add_argument("tool", choices=TOOLS)
     parser.add_argument("action", choices=("list", "show"))
@@ -2236,23 +2774,30 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--max-tool-chars", type=int, default=300)
     parser.add_argument("--max-text-chars", type=int, default=2000)
-    # Off by default: the reader reports a session faithfully, and the caller
-    # decides how much of it to pay for. The resume commands pass a budget.
-    parser.add_argument("--max-turns", type=int, default=0)
+    parser.add_argument("--max-turns", type=int)
     parser.add_argument("--limit", type=int, default=0)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    separator = arguments.index("--") if "--" in arguments else len(arguments)
+    # Older argparse can lose an optional ref after intermixed flags. Keep the
+    # token after `--` literal, even if the ref itself is `--`.
+    args = parser.parse_intermixed_args(arguments[:separator])
+    references = arguments[separator + 1 :]
+    if references:
+        if args.ref is not None or len(references) != 1:
+            parser.error("expected one session reference after --")
+        args.ref = references[0]
     if args.within_min < 0:
         parser.error("--within-min must be non-negative")
     if args.max_tool_chars < 1:
         parser.error("--max-tool-chars must be positive")
     if args.max_text_chars < 1:
         parser.error("--max-text-chars must be positive")
-    if args.max_turns < 0:
+    if args.max_turns is not None and args.max_turns < 0:
         parser.error("--max-turns must be non-negative")
     if args.limit < 0:
         parser.error("--limit must be non-negative")
@@ -2278,10 +2823,17 @@ def main(argv: list[str] | None = None) -> int:
                     _render_list_human(args.tool, args.cwd, sessions, warnings), end=""
                 )
             return 0
-        candidate = resolve_session(args.tool, args.ref, args.cwd, args.within_min)
+        warnings = []
+        candidate = resolve_session(
+            args.tool, args.ref, args.cwd, args.within_min, warnings=warnings
+        )
         result = read_session(
             candidate, args.max_tool_chars, args.max_text_chars, args.max_turns
         )
+        if warnings:
+            result["warnings"] = sorted(
+                result["warnings"] + warnings, key=lambda item: (item["code"], item["message"])
+            )
         if args.json:
             _print_json(result)
         else:
