@@ -1,6 +1,6 @@
 {
   "name": "pi-resume-claude",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Resume Claude Code, Codex, and Antigravity sessions inside Pi",
   "keywords": [
     "pi-package",

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+- `/resume-antigravity` and its skill resume local Antigravity CLI and desktop
+  conversations in Pi. Choose a session by title, UUID, `latest`, or an exact
+  conversation database path.
+- Antigravity recovery reads the local SQLite indexes and JSONL logs. It
+  prefers the current workspace, skips unreadable copies, and selects the
+  transcript with the latest recoverable request. Handoffs default to 120
+  turns and report when an index could not be read.
+
+### Fixed
+- Resume commands wait for the handoff turn in Pi print and JSON modes.
+  Diagnostics go to stderr so JSON output stays parseable.
+- The reader accepts references after `--` on Python 3.8 and later, including
+  older argparse versions.
+
 ## 0.2.0
 
 ### Added
