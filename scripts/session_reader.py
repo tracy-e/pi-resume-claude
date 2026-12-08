@@ -16,7 +16,7 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Iterator
+from typing import Any, BinaryIO, Iterable, Iterator, TextIO
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -384,12 +384,18 @@ def _parse_jsonl_lines(lines: Iterable[str]) -> tuple[list[dict[str, Any]], int]
     return records, malformed
 
 
-def _read_plain_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
+@contextmanager
+def _open_plain_jsonl(path: Path) -> Iterator[TextIO]:
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
-            return _parse_jsonl_lines(handle)
+            yield handle
     except OSError as exc:
         raise ReaderError(f"failed to read session {path}: {exc}") from exc
+
+
+def _read_plain_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
+    with _open_plain_jsonl(path) as handle:
+        return _parse_jsonl_lines(handle)
 
 
 def _claude_segment(boundary: dict[str, Any]) -> dict[str, Any] | None:
@@ -885,33 +891,55 @@ def _claude_title(records: list[dict[str, Any]], turns: list[dict[str, Any]]) ->
     )
 
 
-def _cap_turn_text(
-    turns: list[dict[str, Any]], max_text_chars: int, warnings: list[dict[str, str]], noun: str
-) -> None:
-    """Cap each turn's text so one runaway paste cannot blow up the payload.
-
-    Every turn is kept -- the agent still sees the whole conversation shape --
-    and truncation reports itself through a warning so it is never silent.
-    """
+def _truncate_turn_text(turn: dict[str, Any], max_text_chars: int) -> bool:
+    text = turn["text"]
+    if len(text) <= max_text_chars:
+        return False
     marker = " ...[truncated]"
-    truncated = 0
-    for turn in turns:
-        if len(turn["text"]) <= max_text_chars:
-            continue
-        if max_text_chars > len(marker):
-            # Budget the marker into the cap so the text stays <= max_text_chars.
-            turn["text"] = turn["text"][: max_text_chars - len(marker)].rstrip() + marker
-        else:
-            # Too small to fit the marker: hard-cut rather than overshoot, which
-            # would make the warning's char count a lie.
-            turn["text"] = turn["text"][:max_text_chars]
-        truncated += 1
+    turn["text"] = (
+        text[: max_text_chars - len(marker)].rstrip() + marker
+        if max_text_chars > len(marker)
+        else text[:max_text_chars]
+    )
+    return True
+
+
+def _warn_truncated_turn_text(
+    warnings: list[dict[str, str]], truncated: int, max_text_chars: int, noun: str
+) -> None:
     if truncated:
         _add_warning(
             warnings,
             "message_text_truncated",
             f"Truncated message text in {truncated} turn(s) to {max_text_chars} "
             f"chars each; re-read the {noun} for full text.",
+        )
+
+
+def _cap_turn_text(
+    turns: list[dict[str, Any]], max_text_chars: int, warnings: list[dict[str, str]], noun: str
+) -> None:
+    truncated = sum(_truncate_turn_text(turn, max_text_chars) for turn in turns)
+    _warn_truncated_turn_text(warnings, truncated, max_text_chars, noun)
+
+
+def _turn_budget(max_turns: int) -> tuple[int, int]:
+    # A quarter of the budget for the opening context, the rest for the tail.
+    # A budget of one has room only for the stopping point.
+    head = max(1, max_turns // 4) if max_turns > 1 else 0
+    return head, max_turns - head
+
+
+def _warn_turns_elided(
+    warnings: list[dict[str, str]], total: int, head: int, tail: int
+) -> None:
+    elided = total - head - tail
+    if elided > 0:
+        _add_warning(
+            warnings,
+            "turns_elided",
+            f"Elided {elided} middle turn(s) from {total} total, keeping the first "
+            f"{head} and the last {tail}; re-read the transcript for the full history.",
         )
 
 
@@ -926,17 +954,8 @@ def _elide_middle_turns(
     """
     if max_turns <= 0 or len(turns) <= max_turns:
         return turns
-    # A quarter of the budget for the opening context, the rest for the tail.
-    # A budget of one has room only for the stopping point.
-    head = max(1, max_turns // 4) if max_turns > 1 else 0
-    tail = max(1, max_turns - head)
-    elided = len(turns) - head - tail
-    _add_warning(
-        warnings,
-        "turns_elided",
-        f"Elided {elided} middle turn(s) from {len(turns)} total, keeping the first "
-        f"{head} and the last {tail}; re-read the transcript for the full history.",
-    )
+    head, tail = _turn_budget(max_turns)
+    _warn_turns_elided(warnings, len(turns), head, tail)
     return turns[:head] + turns[len(turns) - tail :]
 
 
